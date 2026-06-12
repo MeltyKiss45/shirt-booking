@@ -12,11 +12,75 @@ const DATA_FILE = path.join(DATA_DIR, 'bookings.json');
 const MAX_VALUE = 9999;
 
 let mutationQueue = Promise.resolve();
+let storageReadyPromise = null;
+let databasePool = null;
 
 function queueMutation(task) {
   const run = mutationQueue.then(task, task);
   mutationQueue = run.then(() => undefined, () => undefined);
   return run;
+}
+
+function usesDatabase() {
+  return Boolean(String(process.env.DATABASE_URL || '').trim());
+}
+
+function getDatabasePool() {
+  if (!usesDatabase()) return null;
+  if (databasePool) return databasePool;
+
+  let Pool;
+  try {
+    ({ Pool } = require('pg'));
+  } catch (error) {
+    const missing = new Error('DATABASE_URL is set, but the `pg` package is not installed.');
+    missing.cause = error;
+    throw missing;
+  }
+
+  const sslSetting = String(process.env.DATABASE_SSL || '').trim().toLowerCase();
+  const poolConfig = { connectionString: process.env.DATABASE_URL };
+  if (['true', '1', 'require', 'required'].includes(sslSetting)) {
+    poolConfig.ssl = { rejectUnauthorized: false };
+  } else if (['false', '0', 'disable', 'disabled'].includes(sslSetting)) {
+    poolConfig.ssl = false;
+  }
+
+  databasePool = new Pool(poolConfig);
+  return databasePool;
+}
+
+async function ensureDatabaseSchema() {
+  const pool = getDatabasePool();
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS reservations (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      student_id TEXT NOT NULL,
+      cohort INTEGER NOT NULL,
+      number INTEGER NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      CONSTRAINT reservations_student_id_key UNIQUE (student_id),
+      CONSTRAINT reservations_cohort_number_key UNIQUE (cohort, number)
+    )
+  `);
+}
+
+async function ensureStorageReady() {
+  if (!storageReadyPromise) {
+    storageReadyPromise = (async () => {
+      if (usesDatabase()) {
+        await ensureDatabaseSchema();
+      } else {
+        await ensureDataFile();
+      }
+    })().catch((error) => {
+      storageReadyPromise = null;
+      throw error;
+    });
+  }
+
+  return storageReadyPromise;
 }
 
 function sendJson(res, statusCode, payload) {
@@ -88,8 +152,13 @@ function normalizeStoredBooking(entry) {
   const cohort = parseIntegerInRange(entry.cohort ?? entry.year);
   const number = parseIntegerInRange(entry.number);
   const name = normalizeText(entry.name);
-  const studentId = normalizeStudentId(entry.studentId);
-  const createdAt = typeof entry.createdAt === 'string' ? entry.createdAt : new Date().toISOString();
+  const studentId = normalizeStudentId(entry.studentId ?? entry.student_id);
+  const createdAtValue = entry.createdAt ?? entry.created_at;
+  const createdAt = createdAtValue instanceof Date
+    ? createdAtValue.toISOString()
+    : typeof createdAtValue === 'string'
+      ? createdAtValue
+      : new Date().toISOString();
 
   if (!cohort || !number || !name || !studentId) {
     return null;
@@ -115,7 +184,7 @@ async function ensureDataFile() {
   }
 }
 
-async function loadBookings() {
+async function loadBookingsFromFile() {
   try {
     const raw = await fs.readFile(DATA_FILE, 'utf8');
     const parsed = JSON.parse(raw);
@@ -132,8 +201,72 @@ async function loadBookings() {
   }
 }
 
-async function saveBookings(bookings) {
+async function saveBookingsFromFile(bookings) {
   await fs.writeFile(DATA_FILE, JSON.stringify(bookings, null, 2) + '\n', 'utf8');
+}
+
+async function loadBookingsFromDatabase() {
+  const pool = getDatabasePool();
+  const result = await pool.query(`
+    SELECT
+      id,
+      name,
+      student_id AS "studentId",
+      cohort,
+      number,
+      created_at AS "createdAt"
+    FROM reservations
+    ORDER BY cohort ASC, number ASC, created_at ASC
+  `);
+
+  return result.rows
+    .map(normalizeStoredBooking)
+    .filter(Boolean)
+    .sort(sortBookings);
+}
+
+async function saveBookingsFromDatabase(bookings) {
+  const pool = getDatabasePool();
+  const client = await pool.connect();
+
+  try {
+    await client.query('BEGIN');
+    await client.query('DELETE FROM reservations');
+
+    for (const booking of bookings) {
+      await client.query(
+        `
+          INSERT INTO reservations (id, name, student_id, cohort, number, created_at)
+          VALUES ($1, $2, $3, $4, $5, $6)
+        `,
+        [
+          booking.id,
+          booking.name,
+          booking.studentId,
+          booking.cohort,
+          booking.number,
+          booking.createdAt
+        ]
+      );
+    }
+
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+async function loadBookings() {
+  await ensureStorageReady();
+  return usesDatabase() ? loadBookingsFromDatabase() : loadBookingsFromFile();
+}
+
+async function saveBookings(bookings) {
+  await ensureStorageReady();
+  return usesDatabase() ? saveBookingsFromDatabase(bookings) : saveBookingsFromFile(bookings);
 }
 
 function readBody(req) {
@@ -484,6 +617,11 @@ async function requestHandler(req, res) {
   try {
     const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
 
+    if (url.pathname === '/healthz') {
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
     if (url.pathname === '/api/reservations' || url.pathname.startsWith('/api/reservations/')) {
       await handleApiReservations(req, res, url);
       return;
@@ -506,7 +644,7 @@ async function requestHandler(req, res) {
 }
 
 async function main() {
-  await ensureDataFile();
+  await ensureStorageReady();
   const server = http.createServer((req, res) => {
     requestHandler(req, res);
   });

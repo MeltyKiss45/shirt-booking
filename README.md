@@ -58,3 +58,19 @@ ADMIN_PASSWORD=your-password
 - ตั้ง environment variable `PORT` ตามแพลตฟอร์มที่ใช้งาน
 - ตั้ง `ADMIN_PASSWORD` เพื่อเปลี่ยนรหัสหลังบ้าน
 - ถ้าต้องการเก็บข้อมูลถาวรข้ามการ deploy ใหม่ ควรต่อฐานข้อมูลจริงแทนไฟล์ JSON
+
+## Render Postgres
+
+ถ้าจะใช้ Render แบบ free และอยากให้ข้อมูลไม่หายหลัง redeploy ให้สร้าง Render Postgres แล้วตั้ง environment variable ใน Web Service:
+
+```text
+DATABASE_URL=<Render Postgres internal connection string>
+```
+
+เมื่อมี `DATABASE_URL` ระบบจะใช้ Postgres อัตโนมัติ ถ้าไม่มี `DATABASE_URL` ระบบจะกลับไปใช้ไฟล์ `data/bookings.json` ซึ่งเหมาะกับการทดสอบในเครื่องเท่านั้น
+
+รหัสผ่านหลังบ้านยังเปลี่ยนด้วย:
+
+```text
+ADMIN_PASSWORD=<รหัสผ่านที่ต้องการ>
+```
