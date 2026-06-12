@@ -1,0 +1,14 @@
+{
+  "name": "shirt-reservation-form",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Thai shirt reservation form with per-year duplicate checks.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node server.js"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
